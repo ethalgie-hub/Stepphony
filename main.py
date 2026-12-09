@@ -8,6 +8,7 @@ import os
 import shutil
 import img_to_midi as ImgToMidiAI       #img_to_midi  was completly written by AI models
 import music_player as MusicPlayerAI    #music_player was completly written by AI models
+import mido
 
 
 
@@ -25,6 +26,30 @@ def pdf_to_jpeg(filename):
             imgList.append(f"{DES_path}image_{page}.jpeg")
             print(COLOR.YELLOW + f"\tPage number {page+1} saved successfuly") 
         return pdf_file.page_count
+
+
+def resolve_note_overflow(notes, max_notes):
+    notes = Music.sort(notes, "note")
+
+    n = len(notes)
+
+    if n <= max_notes:
+        return []
+
+    removed_notes = []
+    num_notes_to_remove = n - max_notes
+
+    if num_notes_to_remove % 2 == 0: # if num_notes_to_be_removed is even remove Q1 and Q3
+        q1 = n // 4
+        q3 = n - 1 - q1
+
+        removed_notes.append(notes.pop(q3))
+        removed_notes.append(notes.pop(q1))
+    else:
+        removed_notes.append(notes.pop(n // 2))
+
+    return removed_notes + resolve_note_overflow(notes, max_notes)
+
 
     
 #_______________________________________________________________________________________
@@ -44,12 +69,18 @@ for file in filesInFolder:
     os.remove(DES_path+file)
 
 class Music:
-    def __init__(self, pitch, duration, relative_start_time):
-        self.pitch = pitch
-        self.dur = duration
-        self.stime = relative_start_time
+    def __init__(self, atime, event, note, velocity, track = 1, channel = 0 ):
+        self.atime = atime      ### Absolute time # non-relative time to apply event
+        self.event = event      ### event         # event to be applied {Note_on = 1, Note_off = 0}
+        self.note  = note       ### note          # pitch being played {0, 127} 
+        self.velo  = velocity   ### velocity      # how hard the note is struck in range 
+        self.track = track      ### track         # which track this note exists in
+        self.channel = channel  ### channel       # which channel this note exists in
 
+    def sort(notes, sort_method="atime"):
+        return sorted(notes, key=lambda note: getattr(note, sort_method))
 
+NUM_MOTORS = 6
 
 #_______________________________________________________________________________________
 #               FILE EXTRACTION AND RECOGNITION
@@ -58,7 +89,7 @@ class Music:
 
 
 FileWorksWell = False
-while FileWorksWell == False: \
+while FileWorksWell == False: 
 
     imgList = []
 
@@ -101,8 +132,8 @@ while FileWorksWell == False: \
 
             print(COLOR.YELLOW + "Converting image/s to a midi file")
 
-            ImgToMidiAI.image_to_midi(   imgList,                            #Src:  list of images
-                                MidiPath,                           #dest: name of file created
+            ImgToMidiAI.image_to_midi(   imgList,                   # Src:  list of images
+                                MidiPath,                           # dest: name of file created
                                 audiveris_path=AUDIVERIS_path,)     # Path to Audiveris.exe
 
             print(COLOR.YELLOW + "Image/s converted to a midi file successfuly\n")
@@ -129,6 +160,129 @@ while FileWorksWell == False: \
         print(COLOR.RED + "Please try again\n\n")
 
 
+#_______________________________________________________________________________________
+#               CREATE ONE LIST OF NOTES
+
+# Add all notes to a single list
+
+midi = mido.MidiFile(MidiPath)
+notes = [] 
+
+for track_number, track in enumerate(midi.tracks):
+    abs_time = 0
+
+    for event in track:
+        abs_time += event.time
+        if event.type in ("note_on", "note_off"):
+            event_code = int(event.type == "note_on" and event.velocity > 0)
+
+            node = Music(abs_time, event_code, event.note, event.velocity, track_number, event.channel)
+            notes.append(node)
+
+notes= Music.sort(notes)
+
+#_______________________________________________________________________________________
+#               REMOVE ERRORS
+
+# active_notes = set()
+
+# for note in notes:
+#     if note.event == 1:
+#         active_notes.add(note.note)
+#     elif note.event == 0:
+#         if active_notes.__contains__(note.note):
+#             active_notes.remove(note.note)
+#         else:
+#             notes.remove(note)
+
+#   the following ensures that every note turned on is turned back off eventually
+#   it also ensures there are no extra turn-note-off as to optimize memory
+Looping =0
+
+while Looping < 2:
+
+    active_notes = {}
+    invalid_notes = []
+
+    for note in notes:
+        key = (note.track, note.channel, note.note)
+
+        if note.event == 1:
+            active_notes[key] = note
+
+        elif note.event == 0:
+            if key in active_notes:
+                active_notes.pop(key)
+            else:
+                invalid_notes.append(note)
+
+    # Remaining notes that are on without a matching off.
+    for v in active_notes.values():
+                invalid_notes.append(v)
+
+    if not invalid_notes:
+        Looping += 1
+    else:
+        Looping = 0
+        for note in invalid_notes:
+            notes.remove(note)
+
+#_______________________________________________________________________________________
+#               Ensure only K notes are aloowed to be played at the same time given k is the number of motors
+#_______________________________________________________________________________________
+
+active_notes = {}
+fixed_notes = notes
+
+for i, note in enumerate(fixed_notes):
+    key = (note.track, note.channel, note.note)
+
+    if note.event == 1:
+        active_notes[key] = note
+    elif note.event == 0:
+        active_notes.pop(key, None)
+
+    if len(active_notes) > NUM_MOTORS:
+        remove = resolve_note_overflow(list(active_notes.values()), NUM_MOTORS)
+
+        for removed_note in remove:
+            fixed_notes.remove(removed_note)
+
+            removed_key = (
+                removed_note.track,
+                removed_note.channel,
+                removed_note.note
+            )
+            active_notes.pop(removed_key, None)
+
+#_______________________________________________________________________________________
+#               Split into lists for motors
+#_______________________________________________________________________________________
+
+motor_notes = [[] for _ in range(NUM_MOTORS)]
+active_motors = {}  # Maps each active note's key to its motor
+free_motors = list(range(NUM_MOTORS))
+
+for note in Music.sort(fixed_notes):
+    key = (note.track, note.channel, note.note)
+
+    if note.event == 1:
+        if key not in active_motors:
+            if not free_motors:
+                raise ValueError("Too many simultaneous notes")
+
+            active_motors[key] = free_motors.pop(0)
+
+        motor = active_motors[key]
+        motor_notes[motor].append(note)
+
+    elif note.event == 0:
+        if key in active_motors:
+            motor = active_motors.pop(key)
+            motor_notes[motor].append(note)
+            free_motors.append(motor)
+
+
 
 #_______________________________________________________________________________________
 #               Finalizing
@@ -140,6 +294,16 @@ while True:
     print("Enter 0, 1, or 2.")
 
 mode = int(selected_mode)
-score_path = MusicPlayerAI.play(MidiPath, mode=mode, instrument="piano")
-if mode == 0:
-    print(f"Sheet music saved to {score_path}")
+
+if mode == 2:
+    MusicPlayerAI.play_motors(
+    motor_notes,
+    time_unit="ticks",
+    midi_path=MidiPath
+)
+else:
+    score_path = MusicPlayerAI.play(
+        MidiPath, mode=mode, instrument="piano"
+    )
+    if mode == 0:
+        print(f"Sheet music saved to {score_path}")

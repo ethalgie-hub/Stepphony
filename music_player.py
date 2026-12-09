@@ -1,7 +1,18 @@
-"""Windows MIDI piano simulator. Importing this module starts nothing.
+"""MIDI piano and motor simulator. Importing this module starts nothing.
 
-    import MusicPlayerAI
-    MusicPlayerAI.play("song.midi", mode=1, instrument="piano")
+    import music_player
+    music_player.play("song.midi", mode=1, instrument="piano")
+    music_player.play("song.midi", mode=2, num_motors=6)
+
+Existing project lists use MIDI ticks, so explicitly pass their source file:
+    music_player.play_motors(motor_notes, time_unit="ticks", midi_path=MidiPath)
+
+Alternatively let the player prepare balanced, valid lists in seconds:
+    motor_notes = music_player.prepare_motor_notes(MidiPath, num_motors=7)
+    music_player.play_motors(motor_notes)
+
+Dependencies: pygame for motors; mido when reading/converting a MIDI file.
+Modes 0 and 1 retain their MuseScore / FluidSynth dependencies.
 
 Run directly for interactive prompts, or use --help for command-line options.
 """
@@ -22,12 +33,13 @@ import sys
 import tempfile
 import time
 
-__all__ = ["play", "MusicPlayerError"]
+__all__ = ["play", "play_motors", "prepare_motor_notes", "MotorNote", "MusicPlayerError"]
 ROOT = Path(__file__).resolve().parent
 COOLDOWN = 0.5
 LOOKAHEAD = 3.0
 SPEED_PRESETS = (0.5, 0.75, 1.0, 1.5, 2.0)
 BASE_GAIN = 0.55
+MOTOR_VELOCITY = 90  # All motor note-ons use the same volume.
 GM_NAMES = (
     "Acoustic Grand Piano|Bright Acoustic Piano|Electric Grand Piano|Honky-tonk Piano|"
     "Electric Piano 1|Electric Piano 2|Harpsichord|Clavinet|Celesta|Glockenspiel|"
@@ -720,12 +732,17 @@ def _show_sheet_music(filename):
 
 
 def play(filename, mode=1, *, instrument="piano", soundfont=None, display_name=None,
-         speed=1.0, volume=100, auto_close=True):
+         speed=1.0, volume=100, auto_close=True, num_motors=6, sound=True,
+         time_unit="seconds", midi_path=None):
     """Display sheet music or play a MIDI file with a falling-note piano window.
 
     mode=0: save and open sheet music in MuseScore; return the saved score path.
     mode=1: standard MIDI type 0/1, all notes, tempo changes, no six-note limit.
-    mode=2: reserved for future optimized lists; print a message and return.
+    mode=2: MIDI filename -> convert timing, balance/reduce notes, assign motors.
+        num_motors sets the positive odd/even motor count (default 6).
+        Existing per-motor lists are also accepted; set time_unit="ticks" and
+        midi_path=the_original_file for tick-based lists. No guessing of units.
+        Motor sound is a synthesized tone; instrument/soundfont apply to mode 1.
     instrument: GM name or zero-based program 0..127; None preserves MIDI programs.
     Percussion on MIDI channel 10 remains percussion even with an override.
     soundfont: optional .sf2/.sf3; otherwise MUSICPLAYER_SOUNDFONT or soundfonts/.
@@ -739,12 +756,17 @@ def play(filename, mode=1, *, instrument="piano", soundfont=None, display_name=N
     Closing its pygame window or pressing Ctrl+C exits early.
     """
     if isinstance(mode, bool) or mode not in (0, 1, 2):
-        raise MusicPlayerError("Mode must be 0 (sheet music), 1 (MIDI), or 2 (future optimized lists).")
+        raise MusicPlayerError("Mode must be 0 (sheet music), 1 (MIDI), or 2 (motor lists).")
     if mode == 0:
         return _show_sheet_music(filename)
     if mode == 2:
-        print("Code not complete: optimized-list playback is not implemented.")
-        return None
+        if isinstance(filename, (str, bytes, os.PathLike)):
+            motors = prepare_motor_notes(filename, num_motors)
+            return play_motors(motors, speed=speed, volume=volume, sound=sound,
+                               auto_close=auto_close, display_name=display_name or Path(filename).name)
+        return play_motors(filename, speed=speed, volume=volume, sound=sound,
+                           time_unit=time_unit, midi_path=midi_path,
+                           auto_close=auto_close, display_name=display_name or "Motor simulator")
     if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.1 <= speed <= 8:
         raise MusicPlayerError("Speed must be between 0.1 and 8.")
     if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not 0 <= volume <= 150:
@@ -814,10 +836,439 @@ def _peak_polyphony(notes):
     return peak
 
 
+@dataclass(frozen=True)
+class MotorNote:
+    """One motor event. atime is absolute seconds, never MIDI ticks."""
+    atime: float
+    event: int
+    note: int
+    velo: int
+    track: int = 0
+    channel: int = 0
+
+
+class MotorNotes(list):
+    """Per-motor lists with explicit timing metadata, including trailing silence."""
+    time_unit = 'seconds'
+
+    def __init__(self, tracks, duration):
+        super().__init__(tracks)
+        self.duration = duration
+
+
+def _midi_timeline(filename):
+    """Read all tracks together, retaining track IDs and the global tempo map."""
+    mido = _dependency('mido')
+    try:
+        midi = mido.MidiFile(Path(filename).expanduser())
+        if midi.type == 2 or midi.ticks_per_beat <= 0:
+            raise MusicPlayerError('Use a type 0/1 MIDI file with ticks-per-beat timing.')
+        raw = []
+        for track_id, track in enumerate(midi.tracks):
+            tick = 0
+            for order, msg in enumerate(track):
+                if msg.time < 0:
+                    raise MusicPlayerError('MIDI delta times cannot be negative.')
+                tick += msg.time
+                raw.append((tick, track_id, order, msg))
+        raw.sort(key=lambda item: item[:3])
+        ticks, seconds, tempos = [0], [0.0], [500000]
+        last_tick, elapsed, tempo = 0, 0.0, 500000
+        timed = []
+        for tick, track_id, _, msg in raw:
+            elapsed += mido.tick2second(tick - last_tick, midi.ticks_per_beat, tempo)
+            last_tick = tick
+            timed.append((tick, elapsed, track_id, msg))
+            if msg.type == 'set_tempo':
+                if msg.tempo <= 0:
+                    raise MusicPlayerError('MIDI tempo must be positive.')
+                tempo = msg.tempo
+                if ticks[-1] == tick:
+                    seconds[-1], tempos[-1] = elapsed, tempo
+                else:
+                    ticks.append(tick)
+                    seconds.append(elapsed)
+                    tempos.append(tempo)
+        def to_seconds(tick):
+            index = bisect_right(ticks, tick) - 1
+            return seconds[index] + mido.tick2second(
+                tick - ticks[index], midi.ticks_per_beat, tempos[index])
+        return timed, elapsed, to_seconds
+    except MusicPlayerError:
+        raise
+    except (OSError, ValueError, EOFError, KeyError) as exc:
+        raise MusicPlayerError(f'Cannot read MIDI file {filename}: {exc}') from exc
+
+
+def _keep_pitches(keys, limit):
+    """Keep pitch extremes; remove symmetric quarter positions or the middle."""
+    kept = sorted(keys, key=lambda key: (key[2], key[0], key[1]))
+    while len(kept) > limit:
+        n = len(kept)
+        if (n - limit) % 2 == 0:
+            q1 = n // 4
+            kept.pop(n - 1 - q1)
+            kept.pop(q1)
+        else:
+            kept.pop(n // 2)
+    return kept
+
+
+def _choose_motor_keys(active, num_motors):
+    """Fair active-track quotas; unused slots can be borrowed by busy tracks."""
+    by_track = defaultdict(list)
+    for key in active:
+        by_track[key[0]].append(key)
+    limits = {track: 0 for track in sorted(by_track)}
+    remaining = num_motors
+    while remaining:
+        changed = False
+        for track in limits:
+            if limits[track] < len(by_track[track]):
+                limits[track] += 1
+                remaining -= 1
+                changed = True
+                if not remaining:
+                    break
+        if not changed:
+            break
+    return {key for track, limit in limits.items()
+            for key in _keep_pitches(by_track[track], limit)}
+
+
+def prepare_motor_notes(filename, num_motors=6):
+    """Convert a MIDI file into non-overlapping motor lists in seconds.
+
+    Events at the same tick are handled together. Repeated ons retrigger a key
+    at the fixed motor velocity; one off releases it. Unmatched offs are ignored; EOF stops all.
+    Tracks share capacity, with spare slots going to lower track IDs first.
+    Overflow uses symmetric quarter/middle pitch removal. A held note that was
+    suppressed can resume when capacity is available. Pedal and program changes
+    are not modeled: motors follow note-on/off events, not piano release tails.
+    """
+    if isinstance(num_motors, bool) or not isinstance(num_motors, int) or num_motors < 1:
+        raise MusicPlayerError('num_motors must be a positive integer (odd or even).')
+    from itertools import groupby
+    timed, duration, _ = _midi_timeline(filename)
+    result = [[] for _ in range(num_motors)]
+    active, assigned = {}, {}
+    for tick, batch in groupby(timed, key=lambda item: item[0]):
+        retriggered = set()
+        for _, atime, track_id, msg in batch:
+            if msg.type in ('note_on', 'note_off'):
+                key = (track_id, msg.channel, msg.note)
+                if msg.type == 'note_on' and msg.velocity:
+                    active[key] = MOTOR_VELOCITY
+                    retriggered.add(key)
+                else:
+                    active.pop(key, None)
+            elif msg.type == 'control_change' and msg.control in (120, 123):
+                for key in list(active):
+                    if key[1] == msg.channel:
+                        active.pop(key)
+        selected = _choose_motor_keys(active, num_motors)
+        # Release first, so replacements at exactly the same time use free motors.
+        for key in list(assigned):
+            if key not in selected:
+                motor = assigned.pop(key)
+                result[motor].append(MotorNote(atime, 0, key[2], 0, key[0], key[1]))
+        free = deque(i for i in range(num_motors) if i not in assigned.values())
+        for key in sorted(selected):
+            new = key not in assigned
+            if new:
+                assigned[key] = free.popleft()
+            if new or key in retriggered:
+                result[assigned[key]].append(
+                    MotorNote(atime, 1, key[2], active[key], key[0], key[1]))
+    for key, motor in assigned.items():
+        result[motor].append(MotorNote(duration, 0, key[2], 0, key[0], key[1]))
+    return MotorNotes(result, duration)
+
+
+def _motor_events(motor_notes, time_scale=1.0, *, time_unit='seconds', midi_path=None):
+    """Copy/validate external lists. Ticks require the source MIDI's tempo map."""
+    if isinstance(motor_notes, (str, bytes, os.PathLike)):
+        raise MusicPlayerError('Use play(filename, mode=2) for a MIDI file.')
+    if not isinstance(time_scale, (int, float)) or not math.isfinite(time_scale) or time_scale <= 0:
+        raise MusicPlayerError('time_scale must be positive and finite.')
+    if time_unit not in ('seconds', 'milliseconds', 'ticks'):
+        raise MusicPlayerError('time_unit must be seconds, milliseconds, or ticks.')
+    if getattr(motor_notes, 'time_unit', time_unit) != time_unit:
+        raise MusicPlayerError('Prepared motor notes are already in seconds; do not convert them again.')
+    if time_unit == 'ticks':
+        if midi_path is None:
+            raise MusicPlayerError('Tick timing needs midi_path=the_original_MIDI_file.')
+        if time_scale != 1:
+            raise MusicPlayerError('Use speed to change playback speed with tick timing.')
+        _, _, convert = _midi_timeline(midi_path)
+    else:
+        factor = time_scale * (.001 if time_unit == 'milliseconds' else 1)
+        convert = lambda value: value * factor
+    tracks = []
+    try:
+        for notes in motor_notes:
+            events = []
+            for note in notes:
+                value = float(note.atime)
+                pitch, velocity = note.note, note.velo
+                if not math.isfinite(value) or value < 0:
+                    raise MusicPlayerError('Note times must be finite and nonnegative.')
+                if (note.event not in (0, 1) or not isinstance(pitch, int)
+                        or not 0 <= pitch <= 127 or not isinstance(velocity, (int, float))
+                        or not math.isfinite(velocity) or not 0 <= velocity <= 127):
+                    raise MusicPlayerError('Invalid note event, MIDI pitch, or velocity.')
+                is_on = int(note.event == 1 and velocity > 0)
+                events.append((convert(value), is_on, pitch, MOTOR_VELOCITY if is_on else 0,
+                               (note.track, note.channel, pitch)))
+            tracks.append(sorted(events, key=lambda event: event[0]))
+    except (TypeError, AttributeError, ValueError) as exc:
+        raise MusicPlayerError('Expected a list per motor containing Music objects with '
+                               'atime, event, note, velo, track, and channel.') from exc
+    if not tracks:
+        raise MusicPlayerError('Provide at least one motor list.')
+    for index, events in enumerate(tracks):
+        active = None
+        for _, event, _, _, key in events:
+            if event:
+                if active is not None and active != key:
+                    raise MusicPlayerError(f'Motor {index + 1} contains overlapping notes. '
+                                           'Use play(MidiPath, mode=2, num_motors=NUM_MOTORS) '
+                                           'to rebuild valid assignments.')
+                active = key
+            elif key == active:
+                active = None
+    return tracks
+
+
+class _MotorPlayback:
+    """Deterministic playback state, independent of graphics and audio devices."""
+    def __init__(self, tracks, duration, speed):
+        self.tracks, self.duration, self.speed = tracks, duration, speed
+        self.restart()
+
+    def restart(self):
+        self.position = 0.0
+        self.paused = self.finished = False
+        self.states = [None] * len(self.tracks)
+        self.cursors = [0] * len(self.tracks)
+        self.angles = [0.0] * len(self.tracks)
+
+    def advance(self, dt):
+        changed = set()
+        if self.paused or self.finished:
+            return changed
+        target = min(self.duration, self.position + dt * self.speed)
+        for index, events in enumerate(self.tracks):
+            last = self.position
+            def rotate(until):
+                if self.states[index]:
+                    frequency = 440 * 2 ** ((self.states[index][0] - 69) / 12)
+                    self.angles[index] = (self.angles[index] + (until - last) *
+                                          2 * math.pi * min(3, frequency / 200)) % (2 * math.pi)
+            while self.cursors[index] < len(events) and events[self.cursors[index]][0] <= target:
+                atime, event, pitch, velocity, key = events[self.cursors[index]]
+                rotate(atime)
+                last = atime
+                if event:
+                    self.states[index] = (pitch, velocity, key)
+                    changed.add(index)
+                elif self.states[index] and self.states[index][2] == key:
+                    self.states[index] = None
+                    changed.add(index)
+                self.cursors[index] += 1
+            rotate(target)
+        self.position = target
+        if target >= self.duration:
+            changed.update(i for i, state in enumerate(self.states) if state)
+            self.states = [None] * len(self.tracks)
+            self.finished = True
+        return changed
+
+
+def _tone_samples(pitch):
+    """Quiet continuous tone, looped at an integer number of periods."""
+    from array import array
+    frequency = 440 * 2 ** ((pitch - 69) / 12)
+    cycles = max(1, round(frequency * .1))
+    samples = max(8, round(44100 * cycles / frequency))
+    return array('h', (round(7000 * math.sin(2 * math.pi * cycles * i / samples))
+                       for i in range(samples)))
+
+
+def play_motors(motor_notes, *, time_scale=1.0, time_unit='seconds', midi_path=None,
+                speed=1.0, volume=50, sound=True, auto_close=False,
+                display_name='Motor simulator'):
+    """Play preassigned lists; default atime units are absolute seconds.
+
+    For your existing tick-based lists, supply time_unit='ticks', midi_path=MidiPath.
+    For automatic conversion/reduction/assignment, use play(MidiPath, mode=2).
+    All nonzero note-on velocities use MOTOR_VELOCITY; zero remains note-off.
+    Sound is a quiet synthesized tone, not an actual stepper or piano recording.
+    Space pauses, R restarts, arrows change speed, M mutes, Esc exits.
+    """
+    tracks = _motor_events(motor_notes, time_scale, time_unit=time_unit, midi_path=midi_path)
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not .1 <= speed <= 8:
+        raise MusicPlayerError('Speed must be between 0.1 and 8.')
+    if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not 0 <= volume <= 150:
+        raise MusicPlayerError('Volume must be between 0 and 150.')
+    duration = max((e[0] for track in tracks for e in track), default=0)
+    if isinstance(motor_notes, MotorNotes):
+        duration = max(duration, motor_notes.duration * time_scale)
+    playback = _MotorPlayback(tracks, duration, speed)
+    os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
+    pg = _dependency('pygame')
+    channels, tones = [], {}
+    muted = False
+    def sync_audio(index):
+        if not channels:
+            return
+        state = playback.states[index]
+        if state is None:
+            channels[index].fadeout(8)
+            return
+        pitch, velocity, _ = state
+        # Divide by motor count to keep the sum below full scale even for chords.
+        gain = min(1, volume / 100) * velocity / 127 / len(tracks)
+        channels[index].set_volume(0 if muted else gain)
+        channels[index].play(tones[pitch], loops=-1, fade_ms=5)
+    try:
+        pg.display.init()
+        pg.font.init()
+        screen = pg.display.set_mode((1000, 720), pg.RESIZABLE)
+        pg.display.set_caption(display_name)
+        font, small = pg.font.Font(None, 36), pg.font.Font(None, 23)
+        if sound:
+            try:
+                pg.mixer.quit()
+                pg.mixer.init(frequency=44100, size=-16, channels=1, buffer=512, allowedchanges=0)
+                pg.mixer.set_num_channels(len(tracks))
+                channels = [pg.mixer.Channel(i) for i in range(len(tracks))]
+                for pitch in {event[2] for track in tracks for event in track if event[1]}:
+                    tones[pitch] = pg.mixer.Sound(buffer=_tone_samples(pitch))
+            except pg.error as exc:
+                print(f'Audio unavailable; continuing with animation only: {exc}', file=sys.stderr)
+                channels = []
+                pg.mixer.quit()
+        clock = pg.time.Clock()
+        last = time.perf_counter()
+        finished_at = None
+        for index in playback.advance(0):
+            sync_audio(index)
+        while True:
+            clock.tick(60)
+            now = time.perf_counter()
+            # Advance using the previous state before applying pause/speed changes.
+            for index in playback.advance(now - last):
+                sync_audio(index)
+            last = now
+            for event in pg.event.get():
+                if event.type == pg.QUIT:
+                    return
+                if event.type == pg.VIDEORESIZE:
+                    screen = pg.display.set_mode((max(640, event.w), max(480, event.h)), pg.RESIZABLE)
+                if event.type != pg.KEYDOWN:
+                    continue
+                if event.key == pg.K_ESCAPE:
+                    return
+                if event.key == pg.K_r or (event.key == pg.K_SPACE and playback.finished):
+                    for channel in channels:
+                        channel.stop()
+                    playback.restart()
+                    finished_at = None
+                    for index in playback.advance(0):
+                        sync_audio(index)
+                elif event.key == pg.K_SPACE:
+                    playback.paused = not playback.paused
+                    for channel in channels:
+                        channel.pause() if playback.paused else channel.unpause()
+                elif event.key in (pg.K_UP, pg.K_DOWN):
+                    playback.speed = max(.1, min(8, round(playback.speed +
+                                             (.1 if event.key == pg.K_UP else -.1), 2)))
+                elif event.key == pg.K_m:
+                    muted = not muted
+                    for index, channel in enumerate(channels):
+                        state = playback.states[index]
+                        gain = min(1, volume / 100) * state[1] / 127 / len(tracks) if state else 0
+                        channel.set_volume(0 if muted else gain)
+            if playback.finished:
+                if finished_at is None:
+                    finished_at = now
+                    for channel in channels:
+                        channel.fadeout(8)
+                if auto_close and now - finished_at >= COOLDOWN:
+                    return
+            _draw_motors(pg, screen, font, small, playback.states, playback.angles,
+                         playback.position, duration, playback.paused, playback.speed,
+                         bool(channels) and not muted)
+            pg.display.flip()
+    except pg.error as exc:
+        raise MusicPlayerError(f'Motor simulator failed: {exc}') from exc
+    finally:
+        if sound:
+            pg.mixer.quit()
+        pg.display.quit()
+        pg.font.quit()
+
+
+def _draw_motors(pg, screen, font, small, states, angles, position, duration,
+                 paused, speed, audio):
+    screen.fill((16, 22, 32))
+    width, height = screen.get_size()
+    def text(value, xy, color=(220, 229, 240), face=None):
+        screen.blit((face or small).render(value, True, color), xy)
+    text('MOTOR MUSIC', (28, 22), face=font)
+    text(f'{position:6.2f} / {duration:.2f} s    {speed:g}x    '
+         f'{"FINISHED" if position >= duration else "PAUSED" if paused else "PLAYING"}', (28, 62))
+    text('Space: pause   R: restart   Up/Down: speed   M: mute   Esc: close', (28, height - 51))
+    text('Rotation slowed for visibility | ' + ('Sound on' if audio else 'Silent'),
+         (28, height - 29), (136, 154, 177))
+    count = len(states)
+    cols = max(1, math.ceil(math.sqrt(count)))
+    cols = min(cols, count)
+    rows = math.ceil(count / cols)
+    cw, ch = (width - 40) / cols, (height - 190) / rows
+    side = max(12, min(cw - 28, ch - 60, 180))
+    for index, state in enumerate(states):
+        cx = round(20 + (index % cols + .5) * cw)
+        cy = round(105 + (index // cols) * ch + side / 2)
+        color = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(index / count, .65, .95))
+        rect = pg.Rect(round(cx - side / 2), round(cy - side / 2), round(side), round(side))
+        pg.draw.rect(screen, (5, 7, 10), rect.move(0, 5), border_radius=round(side * .12))
+        pg.draw.rect(screen, (22, 24, 28), rect, border_radius=round(side * .12))
+        pg.draw.rect(screen, color if state else (57, 65, 78), rect, 2,
+                     border_radius=round(side * .12))
+        for dx in (-.36, .36):
+            for dy in (-.36, .36):
+                screw = (round(cx + side * dx), round(cy + side * dy))
+                pg.draw.circle(screen, (92, 99, 109), screw, max(2, round(side * .035)))
+                pg.draw.line(screen, (25, 28, 33), (screw[0]-2, screw[1]), (screw[0]+2, screw[1]), 1)
+        radius = max(4, round(side * .22))
+        pg.draw.circle(screen, (58, 65, 75), (cx, cy), round(radius * 1.35))
+        pg.draw.circle(screen, (214, 220, 227), (cx, cy), radius)
+        pg.draw.circle(screen, (159, 170, 184), (cx, cy), radius, max(1, radius // 7))
+        a = angles[index]
+        def point(r, angle=a):
+            return (round(cx + r * math.cos(angle)), round(cy + r * math.sin(angle)))
+        pg.draw.line(screen, (55, 62, 72), point(-radius * .7), point(radius * .7), max(2, radius // 8))
+        # Small colored tab fixed to the shaft, rotating with its slit.
+        pg.draw.line(screen, color, point(radius * .55), point(radius * 1.25), max(3, radius // 4))
+        pg.draw.circle(screen, color, point(radius * 1.25), max(3, radius // 6))
+        x, y = rect.left, rect.bottom + 9
+        text(f'Motor {index + 1}', (x, y), color)
+        if state:
+            pitch, velocity, key = state
+            name = ('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')[pitch % 12]
+            text(f'{name}{pitch // 12 - 1}  |  {440 * 2 ** ((pitch - 69) / 12):.1f} Hz', (x, y + 22))
+        else:
+            text('Idle', (x, y + 22), (116, 131, 151))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Display MIDI sheet music or play MIDI with a piano animation.")
     parser.add_argument("filename", nargs="?", help="MIDI filename (.mid or .midi)")
     parser.add_argument("--mode", type=int, choices=(0, 1, 2))
+    parser.add_argument("--motors", type=int, default=6, help="Motor count for mode 2 (odd or even)")
+    parser.add_argument("--silent", action="store_true", help="Disable motor audio")
     parser.add_argument("--instrument", default="piano", help="GM name, 0–127, or original (default: piano)")
     parser.add_argument("--soundfont", help="Path to an SF2/SF3 sound library")
     parser.add_argument("--display-name", help="Title shown in the piano window")
@@ -836,10 +1287,10 @@ def main(argv=None):
             filename = input("MIDI filename: ").strip().strip('"')
         mode = args.mode
         if mode is None:
-            mode = int(input("Mode [0 = sheet music, 1 = MIDI, 2 = optimized lists] (default 1): ").strip() or "1")
+            mode = int(input("Mode [0 = sheet music, 1 = MIDI, 2 = motor simulation] (default 1): ").strip() or "1")
         output = play(filename, mode, instrument=args.instrument, soundfont=args.soundfont,
                       display_name=args.display_name, speed=args.speed, volume=args.volume,
-                      auto_close=not args.stay_open)
+                      auto_close=not args.stay_open, num_motors=args.motors, sound=not args.silent)
         if mode == 0:
             print(f"Sheet music saved to {output}")
         return 0

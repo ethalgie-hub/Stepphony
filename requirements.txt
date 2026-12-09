@@ -1,0 +1,6 @@
+colorama
+pymupdf
+mido
+pygame-ce
+pyfluidsynth
+numpy
